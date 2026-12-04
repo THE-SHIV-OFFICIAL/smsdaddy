@@ -1,0 +1,405 @@
+"""TemporaSMS integration (https://temporasms.com).
+Cross-operator routing and automatic fallbacks across all operators.
+"""
+import asyncio
+import json
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from config import ADMIN_IDS, TEMPORA_API_KEY, TEMPORA_API_URL, TEMPORA_WEB_URL, logger
+
+# TemporaSMS active operator IDs
+ALL_OPERATORS = ["1", "2", "7", "8", "9", "10", "11", "12", "13", "15", "16"]
+
+_HARD_ERRORS = ("NO_BALANCE", "BAD_KEY", "USER_BANNED")
+_status_action = {"name": "getStatus"}
+
+
+def tempora_enabled():
+    return bool((TEMPORA_API_KEY or "").strip())
+
+
+# ───────────── low level ─────────────
+def _call_sync(params):
+    params = {"api_key": TEMPORA_API_KEY, **params}
+    params = {k: v for k, v in params.items() if v is not None}
+    url = f"{TEMPORA_API_URL}?{urllib.parse.urlencode(params)}"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (BetaBot)"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.read().decode(errors="ignore").strip()
+    except urllib.error.HTTPError as ex:
+        return ex.read().decode(errors="ignore").strip() or f"HTTP_{ex.code}"
+
+
+async def tp_call(**params):
+    return await asyncio.to_thread(_call_sync, params)
+
+
+def _json(text):
+    try:
+        return json.loads(text)
+    except Exception:
+        return None
+
+
+def _unwrap(data, keys=("data", "result", "prices", "services", "countries")):
+    if isinstance(data, dict):
+        for k in keys:
+            if isinstance(data.get(k), (list, dict)):
+                return data[k]
+    return data
+
+
+def _error_text(res):
+    d = _json(res)
+    if isinstance(d, dict):
+        return str(d.get("title") or d.get("message") or d.get("error") or d.get("status") or res)[:160]
+    return str(res)[:160]
+
+
+# ───────────── code extraction ─────────────
+def extract_code(value):
+    v = str(value or "").strip()
+    if not v:
+        return v
+    if re.fullmatch(r"[A-Za-z0-9\-]{3,10}", v):
+        return v.replace("-", "") if re.fullmatch(r"\d{3}-\d{3,4}", v) else v
+    m = re.search(r"\b(\d{3})[- ](\d{3})\b", v) or None
+    if m:
+        return m.group(1) + m.group(2)
+    m = re.search(r"\b\d{4,8}\b", v)
+    return m.group(0) if m else v
+
+
+def normalize_status(res):
+    res = (res or "").strip()
+    if res.startswith("STATUS_OK"):
+        return "STATUS_OK:" + extract_code(res.split(":", 1)[1] if ":" in res else "")
+    if res.startswith("STATUS_"):
+        return res
+    d = _json(res)
+    if isinstance(d, dict):
+        code = d.get("code") or d.get("sms_code") or d.get("otp") or d.get("sms") or d.get("text")
+        if isinstance(code, list):
+            code = code[0] if code else None
+        if isinstance(code, dict):
+            code = code.get("code") or code.get("text")
+        if code:
+            return "STATUS_OK:" + extract_code(code)
+        st = str(d.get("status") or "").upper()
+        if "CANCEL" in st:
+            return "STATUS_CANCEL"
+        return "STATUS_WAIT_CODE"
+    return res
+
+
+# ───────────── account ─────────────
+async def get_balance():
+    res = await tp_call(action="getBalance")
+    return res.split(":", 1)[1] if res.startswith("ACCESS_BALANCE") else res
+
+
+# ───────────── numbers (all operators) ─────────────
+def _extract_number_payload(res):
+    d = _json(res)
+    if isinstance(d, dict):
+        d = _unwrap(d, ("data", "result")) if "activationId" not in d and "id" not in d and "activation_id" not in d else d
+    if isinstance(d, dict):
+        aid = d.get("activationId") if d.get("activationId") is not None else (
+            d.get("id") if d.get("id") is not None else d.get("activation_id")
+        )
+        phone = d.get("phoneNumber") or d.get("phone_number") or d.get("number") or d.get("phone") or d.get("tel")
+        if aid is not None and phone:
+            out = dict(d)
+            out["activationId"] = aid
+            out["phoneNumber"] = phone
+            return out
+    m = re.match(r"ACCESS_NUMBER:([^:\s]+):(\+?\d+)", res or "")
+    if m:
+        return {"activationId": m.group(1), "phoneNumber": m.group(2)}
+    return None
+
+
+async def _try_get_number(base):
+    last = "no number"
+    for action in ("getNumber", "getNumberV2"):
+        res = await tp_call(action=action, **base)
+        parsed = _extract_number_payload(res)
+        if parsed:
+            return parsed, None
+        last = _error_text(res)
+        if any(h in (res or "") for h in _HARD_ERRORS):
+            return None, last
+
+    for op in ALL_OPERATORS:
+        res = await tp_call(action="getNumber", **{**base, "operator": op})
+        parsed = _extract_number_payload(res)
+        if parsed:
+            return parsed, None
+        last = _error_text(res)
+        if any(h in (res or "") for h in _HARD_ERRORS):
+            return None, last
+
+    return None, last
+
+
+async def get_number(service, country, max_price=None):
+    """Buy a number using plain getNumber/getNumberV2 and valid operator IDs (no 'any' or 'smart' params)."""
+    base = {"service": service, "country": country}
+    if max_price:
+        base["maxPrice"] = max_price
+
+    parsed, last = await _try_get_number(base)
+    if parsed:
+        return parsed
+    if any(h in (last or "") for h in _HARD_ERRORS):
+        raise Exception(last)
+
+    if max_price:
+        parsed, last = await _try_get_number({"service": service, "country": country})
+        if parsed:
+            return parsed
+
+    raise Exception(last)
+
+
+async def get_status(act_id):
+    res = await tp_call(action=_status_action["name"], id=act_id)
+    if "BAD_ACTION" in res and _status_action["name"] == "getStatus":
+        _status_action["name"] = "getSms"
+        res = await tp_call(action="getSms", id=act_id)
+    return normalize_status(res)
+
+
+async def set_status(act_id, status):
+    res = await tp_call(action="setStatus", id=act_id, status=status)
+    d = _json(res)
+    if isinstance(d, dict):
+        st = str(d.get("status") or d.get("message") or "").upper()
+        if int(status) == 8 and (d.get("success") or "CANCEL" in st or "OK" in st):
+            return "ACCESS_CANCEL"
+        if int(status) == 6 and (d.get("success") or "ACTIVAT" in st or "OK" in st):
+            return "ACCESS_ACTIVATION"
+    return res
+
+
+# ───────────── catalog: apps & countries ─────────────
+_services = {"t": 0, "data": []}
+_countries = {"t": 0, "data": {}}
+EMOJI = {
+    "ig": "📸", "fb": "📘", "go": "▶️", "tw": "🐦", "tk": "🎵", "lf": "🎵",
+    "ds": "🎮", "vk": "🌐", "ub": "🚗", "wa": "💬", "tg": "✈️",
+    "nf": "🎬", "am": "🛒", "mm": "📧", "ew": "🎧", "wx": "💬",
+}
+
+
+def _parse_services(raw):
+    out = []
+    data = _unwrap(_json(raw), ("services", "data", "result"))
+    items = data.items() if isinstance(data, dict) else enumerate(data or [])
+    for k, v in items:
+        if isinstance(v, dict):
+            code = v.get("code") or v.get("id") or v.get("service") or (k if isinstance(k, str) else None)
+            name = v.get("name") or v.get("eng") or v.get("title") or v.get("label") or code
+        elif isinstance(v, str):
+            code, name = (k if isinstance(k, str) else None), v
+        else:
+            continue
+        if code and re.fullmatch(r"[A-Za-z0-9_]{1,16}", str(code)):
+            out.append((str(code), str(name or code)))
+    return out
+
+
+async def get_services():
+    if _services["data"] and time.time() - _services["t"] < 3600:
+        return _services["data"]
+    if not tempora_enabled():
+        return _services["data"]
+    data = []
+    try:
+        data = _parse_services(await tp_call(action="getServices"))
+        if not data:
+            data = _parse_services(await tp_call(action="getServices", operator="1"))
+    except Exception as ex:
+        logger.warning("temporasms getServices: %s", ex)
+    if data:
+        _services.update(t=time.time(), data=data)
+    return _services["data"]
+
+
+def service_label(code):
+    for c, n in _services["data"]:
+        if c == code:
+            return EMOJI.get(code, ""), n
+    return EMOJI.get(code, ""), {"wa": "WhatsApp", "tg": "Telegram", "ig": "Instagram", "fb": "Facebook",
+                                  "go": "YouTube / Google"}.get(code, str(code).upper())
+
+
+async def get_country_names():
+    if _countries["data"] and time.time() - _countries["t"] < 3600:
+        return _countries["data"]
+    data = {}
+    try:
+        raw = _unwrap(_json(await tp_call(action="getCountries")), ("countries", "data", "result"))
+        if not raw:
+            raw = _unwrap(_json(await tp_call(action="getCountries", operator="1")), ("countries", "data", "result"))
+        items = raw.items() if isinstance(raw, dict) else enumerate(raw or [])
+        for k, v in items:
+            if isinstance(v, dict):
+                cid = v.get("id", k)
+                data[str(cid)] = v.get("eng") or v.get("name") or v.get("title") or str(cid)
+            elif isinstance(v, str):
+                data[str(k)] = v
+    except Exception as ex:
+        logger.warning("temporasms getCountries: %s", ex)
+    if data:
+        _countries.update(t=time.time(), data=data)
+    return _countries["data"]
+
+
+# ───────────── prices ─────────────
+def _offer(d):
+    if not isinstance(d, dict):
+        return None
+    cost = d.get("cost", d.get("price"))
+    if cost is not None:
+        cnt = d.get("count", d.get("qty", d.get("stock", d.get("quantity", d.get("physicalCount", 0)))))
+        try:
+            return float(cost), int(float(cnt or 0))
+        except Exception:
+            return None
+    pairs = []
+    for k, v in d.items():
+        try:
+            pairs.append((float(k), int(float(v))))
+        except Exception:
+            return None
+    pairs = [p for p in pairs if p[1] > 0]
+    if not pairs:
+        return None
+    return min(p[0] for p in pairs), sum(p[1] for p in pairs)
+
+
+def parse_prices(data, service):
+    out = []
+    data = _unwrap(data, ("prices", "data", "result"))
+    if isinstance(data, list):
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            cid = item.get("country") or item.get("countryId") or item.get("country_id") or item.get("id")
+            o = _offer(item)
+            if cid is not None and o and o[1] > 0:
+                out.append((str(cid), o[0], o[1]))
+        out.sort(key=lambda x: x[1])
+        return out
+    if isinstance(data, dict) and isinstance(data.get(service), dict) and not _offer(data.get(service)):
+        data = data[service]
+        pairs = list(data.items())
+    elif isinstance(data, dict):
+        pairs = [(cid, (svcs or {}).get(service) if isinstance(svcs, dict) and service in svcs
+                  else (svcs if _offer(svcs) else None)) for cid, svcs in data.items()]
+    else:
+        return out
+    for cid, offer in pairs:
+        o = _offer(offer)
+        if o and o[1] > 0:
+            out.append((str(cid), o[0], o[1]))
+    out.sort(key=lambda x: x[1])
+    return out
+
+
+async def list_prices(service):
+    # 1) Query all operators at once (no operator filter)
+    res = await tp_call(action="getPrices", service=service)
+    data = _json(res)
+    if data is not None:
+        rows = parse_prices(data, service)
+        if rows:
+            return rows
+
+    # 2) Fallback: query all known operators in parallel and merge cheapest/stock
+    results = await asyncio.gather(
+        *(tp_call(action="getPrices", service=service, operator=op) for op in ALL_OPERATORS),
+        return_exceptions=True,
+    )
+    merged = {}
+    any_json = data is not None
+    last_err = res[:120] if res else "empty response"
+    for r in results:
+        if isinstance(r, Exception) or not isinstance(r, str):
+            continue
+        d = _json(r)
+        if d is None:
+            last_err = r[:120]
+            continue
+        any_json = True
+        for cid, cost, cnt in parse_prices(d, service):
+            prev = merged.get(cid)
+            if prev is None:
+                merged[cid] = (cost, cnt)
+            else:
+                merged[cid] = (min(prev[0], cost), max(prev[1], cnt))
+    if not any_json:
+        raise Exception(f"bad response: {last_err}")
+    rows = [(cid, c, n) for cid, (c, n) in merged.items() if n > 0]
+    rows.sort(key=lambda x: x[1])
+    if not rows:
+        raise Exception("no stock")
+    return rows
+
+
+# ───────────── admin commands ─────────────
+def register_temporasms(bot):
+    from telethon import events, Button
+
+    def is_admin(e):
+        return e.sender_id in ADMIN_IDS
+
+    @bot.on(events.NewMessage(pattern=r"^/tempora$"))
+    async def _site(e):
+        await e.respond("📲 <b>TemporaSMS</b>\nVirtual numbers for OTP verification",
+                        buttons=[Button.url("Open TemporaSMS", TEMPORA_WEB_URL)])
+
+    @bot.on(events.NewMessage(pattern=r"^/tbalance$"))
+    async def _bal(e):
+        if not is_admin(e): return
+        try: await e.respond(f"💰 TemporaSMS balance: <b>${await get_balance()}</b>")
+        except Exception as ex: await e.respond(f"❌ {ex}")
+
+    @bot.on(events.NewMessage(pattern=r"^/tservices(?: (.+))?$"))
+    async def _svc(e):
+        if not is_admin(e): return
+        q = (e.pattern_match.group(1) or "").strip().lower()
+        rows = [f"<code>{c}</code> {n}" for c, n in await get_services() if not q or q in n.lower() or q == c.lower()]
+        await e.respond("\n".join(rows[:80]) or "No services (check TEMPORA_API_KEY).")
+
+    @bot.on(events.NewMessage(pattern=r"^/tbuy (\S+) (\S+)$"))
+    async def _buy(e):
+        if not is_admin(e): return
+        try:
+            d = await get_number(e.pattern_match.group(1), e.pattern_match.group(2))
+            await e.respond(f"📱 Number: <code>+{str(d['phoneNumber']).lstrip('+')}</code>\n🆔 ID: <code>{d['activationId']}</code>\nUse /tstatus {d['activationId']}")
+        except Exception as ex: await e.respond(f"❌ {ex}")
+
+    @bot.on(events.NewMessage(pattern=r"^/tstatus (\d+)$"))
+    async def _st(e):
+        if not is_admin(e): return
+        res = await get_status(e.pattern_match.group(1))
+        await e.respond(f"🔢 Code: <code>{res.split(':', 1)[1]}</code>" if res.startswith("STATUS_OK") else f"⏳ {res}")
+
+    @bot.on(events.NewMessage(pattern=r"^/tcancel (\d+)$"))
+    async def _cancel(e):
+        if not is_admin(e): return
+        await e.respond(f"🔴 {await set_status(e.pattern_match.group(1), 8)}")
+
+    @bot.on(events.NewMessage(pattern=r"^/tdone (\d+)$"))
+    async def _done(e):
+        if not is_admin(e): return
+        await e.respond(f"✅ {await set_status(e.pattern_match.group(1), 6)}")
+
+    logger.info("TemporaSMS handlers registered")
